@@ -1447,6 +1447,13 @@
                     </div>
                     <span class="material-symbols-outlined arrow">chevron_right</span>
                 </button>
+                <button class="shortcut-btn" id="btn-shortcut-notifications">
+                    <div class="btn-left">
+                        <span class="material-symbols-outlined">notifications_active</span>
+                        <span>开启消息通知</span>
+                    </div>
+                    <span class="material-symbols-outlined arrow">chevron_right</span>
+                </button>
                 <button class="shortcut-btn" id="btn-shortcut-about">
                     <div class="btn-left">
                         <span class="material-symbols-outlined">info</span>
@@ -1583,15 +1590,8 @@
     <script>
         const APP_VERSION = '1.0.0';
 
-        // 第一时间截获 URL 参数，并在独立 PWA 窗口下将 iOS 桌面图标动态切换为 icon.png
+        // PWA 图标在 HTML 中直接声明为 PNG，避免 iOS 添加到主屏幕时读取 SVG 失败
         const INITIAL_SEARCH = window.location.search;
-        if (window.parent === window) {
-            const appleIcon = document.querySelector('link[rel="apple-touch-icon"]');
-            if (appleIcon) {
-                appleIcon.setAttribute('sizes', '180x180');
-                appleIcon.href = 'static/icon.png';
-            }
-        }
 
         const SVG_AVATAR = `<svg viewBox="0 0 24 24" width="22" height="22">
             <circle cx="9.5" cy="12" r="7.5" fill="#ffe082" stroke="#222" stroke-width="1.8"/>
@@ -1665,6 +1665,7 @@
             let lastProcessedLog = "";
             let wsReconnectTimer = null;
             let chatHistory = [];
+            const historyMessageIds = new Set();
 
             function showBotReply(text) {
                 if (!text) return;
@@ -1672,8 +1673,16 @@
                 document.getElementById('bot-reply-widget').classList.add('show');
             }
 
-            function addHistory(type, text) {
-                chatHistory.push({ type, time: new Date(), text });
+            function addHistory(type, text, id, timestamp) {
+                if (id && historyMessageIds.has(id)) return false;
+                if (id) historyMessageIds.add(id);
+                chatHistory.push({
+                    type,
+                    time: timestamp ? new Date(Number(timestamp)) : new Date(),
+                    text,
+                    id: id || ''
+                });
+                return true;
             }
 
             let lastInterruptTime = 0;
@@ -1754,7 +1763,7 @@
                             const { query, device_id } = msg.data;
                             if (selectedDevice && selectedDevice.did !== device_id) return;
                             if (query) {
-                                addHistory('remote', query);
+                                addHistory('remote', query, msg.data.id || `${msg.data.account_id}:${device_id}:${msg.data.timestamp}`, msg.data.timestamp);
                                 showBotReply(query);
                                 interruptXiaoAi();
                             }
@@ -1801,6 +1810,35 @@
             let virtualCurrentIndex = 0;
             const CLONE_SETS = 7;
             let selectedDevice = null;
+
+            // 从 Caller 服务端补收消息：即使 PWA 关闭期间 Miot 收到消息，
+            // 页面重新打开后也会从 NAS 持久化记录中恢复，不依赖 Miot WebSocket 快照。
+            let intercomSyncBusy = false;
+            async function syncIntercomMessages() {
+                if (intercomSyncBusy) return;
+                intercomSyncBusy = true;
+                try {
+                    let path = '/api/v1/jsplugin/remote-caller/messages?limit=200';
+                    if (selectedDevice && selectedDevice.did) {
+                        path += '&device_id=' + encodeURIComponent(selectedDevice.did);
+                    }
+                    const result = await absoluteFetch(path, 'GET');
+                    const messages = result && Array.isArray(result.data) ? result.data : [];
+                    let newest = null;
+                    for (const item of messages) {
+                        if (item && item.text && addHistory('remote', item.text, item.id, item.timestamp)) {
+                            if (!newest || Number(item.timestamp) > Number(newest.timestamp)) newest = item;
+                        }
+                    }
+                    if (newest) showBotReply(newest.text);
+                } catch (error) {
+                    // 页面尚未获得有效 token 或网络暂不可用时，下次轮询继续补收。
+                } finally {
+                    intercomSyncBusy = false;
+                }
+            }
+            setTimeout(syncIntercomMessages, 800);
+            setInterval(syncIntercomMessages, 5000);
             let scrollTimeout = null;
             let isProgrammaticScroll = false;
 
@@ -2497,6 +2535,292 @@
                     pwaTextSpan.textContent = 'PWA 模式';
                     btnShortcutPwa.disabled = false;
                 }
+            });
+
+
+            // ====== iOS PWA Web Push：预先准备，订阅动作直接由点击触发 ======
+            function base64UrlToBytes(value) {
+                const padding = '='.repeat((4 - value.length % 4) % 4);
+                const base64 = (value + padding).replace(/-/g, '+').replace(/_/g, '/');
+                const raw = atob(base64);
+                return Uint8Array.from(raw, ch => ch.charCodeAt(0));
+            }
+
+            let notificationPushSetup = null;
+            let notificationPushSetupError = null;
+
+            // 在用户点击之前完成网络请求和 Service Worker 激活。
+            // iOS 要求 pushManager.subscribe() 由用户手势直接触发，不能先 await 网络请求。
+            (async () => {
+                try {
+                    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+                        throw new Error('当前浏览器不支持后台消息通知');
+                    }
+                    const config = await absoluteFetch('/api/v1/jsplugin/remote-caller/push/config', 'GET');
+                    if (!config || !config.publicKey) throw new Error('推送服务尚未就绪');
+
+                    // Songloft API 路由会校验插件认证信息，iOS 的 SW 脚本请求不会自动携带该认证。
+                    // 插件 static 资源走宿主静态资源服务，无需 API 认证。Push 事件不要求 SW 控制页面，
+                    // 因此使用已验证可注册的 /static/ scope 即可。
+                    // 每次打开页面都使用新的脚本 URL，避免旧版本 query 被 iOS PWA 长期复用。
+                    // 订阅仍绑定同一 scope，不会因此重新订阅或更换 endpoint。
+                    const workerUrl = '/api/v1/jsplugin/remote-caller/static/sw.js?v=' + Date.now();
+                    const registration = await navigator.serviceWorker.register(
+                        workerUrl,
+                        { scope: '/api/v1/jsplugin/remote-caller/static/' }
+                    );
+                    const worker = registration.installing || registration.waiting || registration.active;
+                    if (!worker) throw new Error('Service Worker 未创建');
+                    if (worker.state !== 'activated') {
+                        await new Promise((resolve, reject) => {
+                            const timeout = setTimeout(() => reject(new Error('Service Worker 激活超时')), 15000);
+                            const onStateChange = () => {
+                                if (worker.state === 'activated') {
+                                    clearTimeout(timeout);
+                                    worker.removeEventListener('statechange', onStateChange);
+                                    resolve();
+                                } else if (worker.state === 'redundant') {
+                                    clearTimeout(timeout);
+                                    worker.removeEventListener('statechange', onStateChange);
+                                    reject(new Error('Service Worker 安装失败'));
+                                }
+                            };
+                            worker.addEventListener('statechange', onStateChange);
+                            onStateChange();
+                        });
+                    }
+                    notificationPushSetup = { config, registration };
+                    notificationPushSetupError = null;
+                } catch (error) {
+                    notificationPushSetupError = error;
+                    console.error('准备消息通知失败:', error);
+                }
+            })();
+
+            if ('serviceWorker' in navigator) {
+                navigator.serviceWorker.addEventListener('message', event => {
+                    if (event.data?.type === 'remote-caller-push-received') {
+                        console.info('[push] showNotification completed; notification count:', event.data.visibleCount);
+                        window.__remoteCallerLastPushResult = '通知显示 API 已成功执行；通知数：' + (event.data.visibleCount ?? '无法读取');
+                    } else if (event.data?.type === 'remote-caller-push-diagnostic') {
+                        window.__remoteCallerLastPushResult = event.data.record?.stage + '：' + (event.data.record?.detail || '');
+                    } else if (event.data?.type === 'remote-caller-push-error') {
+                        console.error('[push] System notification display failed:', event.data.message);
+                        window.__remoteCallerLastPushResult = '通知显示失败：' + (event.data.message || '未知错误');
+                        announce('收到推送了，但系统通知显示失败：' + (event.data.message || '未知错误'));
+                    }
+                });
+            }
+
+            // 通知诊断面板：不依赖 Songloft announce，确保 iPhone PWA 中每一步都有可见反馈。
+            function showNotificationStatus(message, extra = '') {
+                let panel = document.getElementById('remote-caller-notification-status');
+                if (!panel) {
+                    panel = document.createElement('div');
+                    panel.id = 'remote-caller-notification-status';
+                    panel.style.cssText = 'position:fixed;z-index:99999;left:16px;right:16px;top:max(16px,env(safe-area-inset-top));padding:16px;border-radius:16px;background:#20242c;color:#fff;box-shadow:0 8px 28px rgba(0,0,0,.35);font:14px/1.55 system-ui;white-space:pre-wrap;word-break:break-word;max-height:55vh;overflow:auto;';
+                    document.body.appendChild(panel);
+                }
+                panel.innerHTML = '';
+                const heading = document.createElement('div');
+                heading.style.cssText = 'font-weight:700;font-size:16px;margin-bottom:8px;';
+                heading.textContent = '消息通知诊断';
+                const diagnosticText = [message, extra].filter(Boolean).join('\n');
+                const content = document.createElement('div');
+                content.textContent = diagnosticText;
+                const pushTrace = document.createElement('div');
+                pushTrace.style.cssText = 'margin-top:10px;padding:10px;border-radius:10px;background:#303641;color:#e8edf5;font-size:12px;white-space:pre-wrap;';
+                pushTrace.textContent = '正在读取 Service Worker 推送记录…';
+                content.appendChild(pushTrace);
+                const pushTracePromise = (async () => {
+                    try {
+                        // Read the same-origin IndexedDB directly from the page.
+                        // This avoids depending on a potentially unreliable SW MessageChannel.
+                        const db = await new Promise((resolve, reject) => {
+                            const request = indexedDB.open('remote-caller-push-diagnostics', 1);
+                            request.onsuccess = () => resolve(request.result);
+                            request.onerror = () => reject(request.error || new Error('IndexedDB 打开失败'));
+                            request.onblocked = () => reject(new Error('IndexedDB 打开被阻塞'));
+                        });
+                        let records;
+                        try {
+                            if (!db.objectStoreNames.contains('events')) {
+                                records = [];
+                            } else {
+                                records = await new Promise((resolve, reject) => {
+                                    const tx = db.transaction('events', 'readonly');
+                                    const request = tx.objectStore('events').getAll();
+                                    request.onsuccess = () => resolve((request.result || []).slice(-30).reverse());
+                                    request.onerror = () => reject(request.error || new Error('读取推送记录失败'));
+                                });
+                            }
+                        } finally {
+                            db.close();
+                        }
+                        const registration = await navigator.serviceWorker.getRegistration('/api/v1/jsplugin/remote-caller/static/').catch(() => null);
+                        const worker = registration?.active || registration?.waiting || registration?.installing;
+                        const subscription = registration?.pushManager ? await registration.pushManager.getSubscription().catch(() => null) : null;
+                        const workerInfo = 'SW=' + (worker?.state || '未找到') +
+                            '; controlled=' + Boolean(navigator.serviceWorker.controller) +
+                            '; script=' + (worker?.scriptURL || '无') +
+                            '; scope=' + (registration?.scope || '无注册') +
+                            '; pushSubscription=' + Boolean(subscription) +
+                            '; endpoint=' + (subscription?.endpoint ? new URL(subscription.endpoint).origin : '无');
+                        pushTrace.textContent = records.length
+                            ? 'Service Worker 推送记录（最新在前）：\\n' + records.map(item => item.time + '  ' + item.stage + (item.detail ? '\\n' + item.detail : '')).join('\\n\\n') + '\\n\\n' + workerInfo
+                            : '本机 IndexedDB 中没有收到过 Push 事件的记录。\\n' + workerInfo;
+                    } catch (error) {
+                        pushTrace.textContent = '直接读取推送记录失败：' + (error?.message || error);
+                    }
+                    return pushTrace.textContent;
+                })();
+                const actions = document.createElement('div');
+                actions.style.cssText = 'display:flex;gap:10px;flex-wrap:wrap;margin-top:14px;';
+                const copy = document.createElement('button');
+                copy.textContent = '复制诊断信息';
+                copy.style.cssText = 'padding:9px 16px;border:0;border-radius:20px;background:#aac7ff;color:#10243e;font-weight:700;';
+                copy.addEventListener('click', async () => {
+                    try {
+                        copy.textContent = '正在整理…';
+                        const traceText = await pushTracePromise;
+                        const fullDiagnosticText = [diagnosticText, 'Service Worker 推送记录：', traceText].join('\n\n');
+                        if (navigator.clipboard && window.isSecureContext) {
+                            await navigator.clipboard.writeText(fullDiagnosticText);
+                        } else {
+                            const textarea = document.createElement('textarea');
+                            textarea.value = fullDiagnosticText;
+                            textarea.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+                            document.body.appendChild(textarea);
+                            textarea.focus();
+                            textarea.select();
+                            const copied = document.execCommand('copy');
+                            textarea.remove();
+                            if (!copied) throw new Error('浏览器不允许复制');
+                        }
+                        copy.textContent = '已复制';
+                    } catch (error) {
+                        copy.textContent = '复制失败，请长按选择文字';
+                        console.warn('复制通知诊断信息失败:', error);
+                    }
+                });
+                const localTest = document.createElement('button');
+                localTest.textContent = '本机通知测试';
+                localTest.style.cssText = 'padding:9px 16px;border:0;border-radius:20px;background:#aac7ff;color:#10243e;font-weight:700;';
+                localTest.addEventListener('click', async () => {
+                    localTest.disabled = true;
+                    localTest.textContent = '测试中…';
+                    try {
+                        if (!('Notification' in window) || Notification.permission !== 'granted') {
+                            throw new Error('系统通知权限不是 granted：' + (('Notification' in window) ? Notification.permission : '不支持'));
+                        }
+                        const registration = await navigator.serviceWorker.getRegistration('/api/v1/jsplugin/remote-caller/static/');
+                        if (!registration || !registration.active) throw new Error('没有已激活的 Service Worker');
+                        await registration.showNotification('远程呼唤 · 本机通知测试', {
+                            body: '这条通知由 iPhone 本机直接显示，没有经过 Apple 推送服务。',
+                            tag: 'remote-caller-local-notification-test-' + Date.now(),
+                            renotify: true,
+                            icon: 'icon.png',
+                            badge: 'icon.png'
+                        });
+                        localTest.textContent = '本机通知成功';
+                        pushTrace.textContent = '本机通知测试成功：ServiceWorkerRegistration.showNotification() 已完成。\n\n' + pushTrace.textContent;
+                    } catch (error) {
+                        localTest.textContent = '本机通知失败';
+                        pushTrace.textContent = '本机通知测试失败：' + (error?.message || String(error)) + '\n\n' + pushTrace.textContent;
+                    } finally {
+                        localTest.disabled = false;
+                    }
+                });
+                const close = document.createElement('button');
+                close.textContent = '关闭';
+                close.style.cssText = 'padding:9px 18px;border:0;border-radius:20px;background:transparent;color:#fff;border:1px solid #777;font-weight:700;';
+                close.addEventListener('click', () => panel.remove());
+                actions.append(localTest, copy, close);
+                panel.append(heading, content, actions);
+            }
+
+            async function enableIntercomNotifications() {
+                showNotificationStatus('已点击开启，正在检查通知环境…', [
+                    '权限：' + (('Notification' in window) ? Notification.permission : '不支持'),
+                    'PWA：' + ((window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true) ? '独立模式' : '浏览器模式'),
+                    '推送初始化：' + (notificationPushSetup ? '已完成' : (notificationPushSetupError ? '失败' : '准备中'))
+                ].join('\\n'));
+                if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+                    showNotificationStatus('当前浏览器不支持后台消息通知');
+                    return;
+                }
+                const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+                if (/iPhone|iPad|iPod/i.test(navigator.userAgent) && !isStandalone) {
+                    showNotificationStatus('请先将远程呼唤添加到主屏幕，再从主屏幕打开后开启通知');
+                    return;
+                }
+
+                if (Notification.permission === 'denied') {
+                    showNotificationStatus('通知权限已被禁止，请在 iPhone 设置中允许远程呼唤发送通知');
+                    return;
+                }
+                if (Notification.permission === 'default') {
+                    const permission = await Notification.requestPermission();
+                    if (permission !== 'granted') {
+                        showNotificationStatus('通知权限未开启，可在系统设置中允许远程呼唤发送通知');
+                        return;
+                    }
+                    // 权限弹窗会消耗本次用户手势；让用户再次点击，确保 subscribe 有独立手势。
+                    showNotificationStatus('系统通知权限已允许，请再点一次“消息通知”完成订阅');
+                    return;
+                }
+
+                if (!notificationPushSetup) {
+                    showNotificationStatus(notificationPushSetupError
+                        ? '通知服务准备失败：' + (notificationPushSetupError.message || '请稍后重试')
+                        : '通知服务正在准备，请稍后再点一次', '请等待几秒后重新点击。');
+                    return;
+                }
+
+                try {
+                    const { config, registration } = notificationPushSetup;
+                    // 不先 await getSubscription；subscribe 在本次点击事件中直接调用。
+                    // 同一 VAPID key 下已有订阅时，浏览器会返回现有订阅。
+                    const subscriptionPromise = registration.pushManager.subscribe({
+                        userVisibleOnly: true,
+                        applicationServerKey: base64UrlToBytes(config.publicKey)
+                    });
+                    const subscription = await subscriptionPromise;
+                    await absoluteFetch('/api/v1/jsplugin/remote-caller/push/subscribe', 'POST', subscription.toJSON());
+
+                    // Keep the static-scope worker registered: it owns the Push subscription
+                    // and must remain available to receive background Push events.
+
+                    const status = await absoluteFetch('/api/v1/jsplugin/remote-caller/push/status', 'GET');
+                    if (!status || !status.success || !status.subscriptionCount) {
+                        showNotificationStatus('订阅没有保存成功，请重新开启通知', JSON.stringify(status));
+                        return;
+                    }
+                    const test = await absoluteFetch('/api/v1/jsplugin/remote-caller/push/test', 'POST', { endpoint: subscription.endpoint });
+                    if (!test || !test.success) {
+                        showNotificationStatus('订阅已保存，但测试推送失败：' + (test?.error || '未知错误'), JSON.stringify(test, null, 2));
+                    } else if (test.accepted > 0) {
+                        showNotificationStatus(test.targeted
+                            ? '测试请求已发送。HTTP 201 仅表示 Apple 已接受请求，不代表 iPhone 已收到；请核对加密自检与推送响应诊断。'
+                            : '推送服务已接受测试通知，请查看系统通知。', JSON.stringify(test, null, 2));
+                    } else if (test.subscriptions === 0) {
+                        showNotificationStatus('测试失败：服务器没有保存任何推送订阅', JSON.stringify(test, null, 2));
+                    } else {
+                        showNotificationStatus('测试推送失败：' + (test.details || []).join('；'), JSON.stringify(test, null, 2));
+                    }
+                } catch (error) {
+                    console.error('启用消息通知失败:', error);
+                    showNotificationStatus('开启通知失败：' + (error?.payload?.error || error?.message || '请检查推送服务'), error?.stack || JSON.stringify(error?.payload || {}, null, 2));
+                }
+            }
+
+            document.getElementById('btn-shortcut-notifications').addEventListener('click', () => {
+                closeShortcutMenu();
+                showNotificationStatus('按钮已触发，正在启动通知检查…');
+                enableIntercomNotifications().catch(error => {
+                    console.error('通知按钮执行异常:', error);
+                    showNotificationStatus('通知按钮执行异常：' + (error?.message || String(error)), error?.stack || '');
+                });
             });
 
             const aboutModal = document.getElementById('about-modal');
