@@ -2041,6 +2041,39 @@
             border: 1.5px solid var(--md-primary);
             box-sizing: border-box;
         }
+        /* ================= 关于弹窗 · 特别鸣谢卡片 ================= */
+        .about-thanks-card {
+            display: flex;
+            align-items: flex-start;
+            gap: 10px;
+            padding: 11px 12px;
+            border-radius: 14px;
+            border: 1.5px solid var(--md-primary);
+            background: var(--md-surface-container, var(--md-surface-container-lowest));
+            font-size: 12px;
+            line-height: 1.55;
+            color: var(--md-on-surface-variant);
+            box-shadow: 0 3px 10px rgba(65, 95, 145, 0.12);
+        }
+        .about-thanks-icon {
+            font-size: 18px;
+            line-height: 1.2;
+            flex-shrink: 0;
+        }
+        .about-thanks-card strong {
+            color: var(--md-on-surface);
+        }
+        .about-thanks-link {
+            color: var(--md-primary);
+            font-weight: 900;
+            text-decoration: underline;
+            text-underline-offset: 2px;
+            margin: 0 2px;
+            touch-action: manipulation;
+        }
+        .about-thanks-link:active {
+            opacity: 0.65;
+        }
     </style>
 </head>
 <body>
@@ -2430,20 +2463,12 @@
                     <div class="about-section-title">🎮 趣味应用场景</div>
                     <div class="about-scene-grid">
                         <div class="about-scene-item">
-                            <div class="about-scene-head">📻 家庭对讲机</div>
-                            <div class="about-scene-desc">跨房间赛博喊话，吃饭叫人不用扯嗓子</div>
-                        </div>
-                        <div class="about-scene-item">
-                            <div class="about-scene-head">⏰ 夺命连环 Call</div>
-                            <div class="about-scene-desc">音量拉满原音咆哮，专治早上赖床不起</div>
+                            <div class="about-scene-head">📢 远程喊话</div>
+                            <div class="about-scene-desc">孩子喊话实时推送提醒，大人在外也能随时对讲</div>
                         </div>
                         <div class="about-scene-item">
                             <div class="about-scene-head">👻 搞怪整蛊</div>
-                            <div class="about-scene-desc">深夜小爱 TTS 悄悄传话，制造科技惊喜</div>
-                        </div>
-                        <div class="about-scene-item">
-                            <div class="about-scene-head">🐱 远程逗宠</div>
-                            <div class="about-scene-desc">出门在外原声呼唤主子，围观歪头杀</div>
+                            <div class="about-scene-desc">深夜小爱 TTS 悄悄传话，轻松制造科技惊喜</div>
                         </div>
                     </div>
                 </div>
@@ -2456,17 +2481,25 @@
                             <span><strong>PWA 独立应用：</strong>Material Design 3 现代风格，支持添加到手机桌面独立运行，自动适配白天 / 黑夜模式。</span>
                         </div>
                         <div class="about-feature-row">
-                            <span>🎙️</span>
-                            <span><strong>双模延迟发送：</strong>自由切换本人原音与小爱语音，支持松手后 1~10 秒延迟自动发送（可随时取消）及原音试听。</span>
+                            <span>🤖</span>
+                            <span><strong>智能应答与打断：</strong>打开当前音箱页面时自动回复「收到」，后台自动静默打断小爱，告别自说自话。</span>
                         </div>
                         <div class="about-feature-row">
                             <span>💬</span>
                             <span><strong>实时对话记录：</strong>气泡实时显示对方呼叫小爱的内容，完整留存双方对话记录，随时翻看互动详情。</span>
                         </div>
-                        <div class="about-feature-row">
-                            <span>🛡️</span>
-                            <span><strong>贴心安全防线：</strong>音量超过 80% 触发二次预警防惊吓，内置 HTTPS 录音环境检测与友好防呆提示。</span>
-                        </div>
+                    </div>
+                </div>
+
+                <div>
+                    <div class="about-section-title">🙏 特别鸣谢</div>
+                    <div class="about-thanks-card">
+                        <span class="about-thanks-icon">💌</span>
+                        <span>
+                            衷心感谢 GitHub 开发者
+                            <a class="about-thanks-link" href="https://github.com/iamcool666" target="_blank" rel="noopener noreferrer">@iamcool666</a>
+                            提交 PR 贡献代码，为本插件新增了 <strong>iPhone 实时消息推送</strong> 与 <strong>桌面角标提醒</strong> 功能，让远程呼唤体验更完整！
+                        </span>
                     </div>
                 </div>
             </div>
